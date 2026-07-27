@@ -1,0 +1,10 @@
+# workflow 裡的 run: 區塊是在 Linux runner 上跑的 bash script。
+# 如果行尾變成 CRLF，bash 會把 \r 當成命令的一部分，出現
+# "$'\r': command not found" 這種難查的錯誤。
+# 不管本機 git 的 autocrlf 怎麼設，這裡強制 LF。
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.sh   text eol=lf
+
+# 文件用 LF 就好，跨平台看都正常
+*.md   text eol=lf
