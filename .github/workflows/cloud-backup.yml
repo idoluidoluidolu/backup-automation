@@ -204,15 +204,26 @@ jobs:
           set -euo pipefail
           rclone delete "b2:${B2_BUCKET}/neon/" --min-age 30d --stats-one-line
 
+      # 用 tee 讓內容同時進 step summary 和 stdout。
+      # 只寫進 GITHUB_STEP_SUMMARY 的話，log 裡看不到這些數字，
+      # 事後用 gh run view --log 除錯時就少了最關鍵的核對依據。
       - name: Write summary
         if: always()
         run: |
           {
             echo "### 備份結果"
             echo ""
+            echo '| 目錄 | 物件數 | 大小 |'
+            echo '|---|---|---|'
+            for p in neon local $(rclone lsjson "b2:${B2_BUCKET}/r2" --dirs-only 2>/dev/null | jq -r '.[].Name | "r2/" + .'); do
+              row=$(rclone size "b2:${B2_BUCKET}/${p}" --json 2>/dev/null \
+                    | jq -r --arg p "$p" '"| \($p) | \(.count) | \((.bytes/1048576*10|round)/10) MB |"')
+              if [ -n "$row" ]; then echo "$row"; fi
+            done
+            echo ""
             if rclone size "b2:${B2_BUCKET}" --json > /tmp/size.json 2>/dev/null; then
-              jq -r '"總計 \(.count) 個物件，\((.bytes/1073741824*100|round)/100) GB"' /tmp/size.json
+              jq -r '"**總計 \(.count) 個物件，\((.bytes/1073741824*100|round)/100) GB**"' /tmp/size.json
             else
               echo "無法讀取 B2 用量"
             fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
