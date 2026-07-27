@@ -1,0 +1,149 @@
+﻿# 雲端備份：R2 + Neon → Backblaze B2
+#
+# 完全在 GitHub 的機器上跑，不需要你的電腦開著。
+# rclone 是流式傳輸（從 R2 讀、直接寫 B2，不落地），所以 runner 磁碟不會爆。
+#
+# 放置位置：<你的 repo>/.github/workflows/cloud-backup.yml
+# 需要的 Secrets 見 SETUP.md
+
+name: Cloud Backup (R2 + Neon → B2)
+
+on:
+  schedule:
+    # UTC 19:00 = 台灣時間 03:00。GitHub 的排程在繁忙時段可能延遲幾十分鐘，
+    # 這對每日備份無所謂。
+    - cron: '0 19 * * *'
+  workflow_dispatch:        # 允許在 Actions 頁面手動觸發
+
+concurrency:
+  group: cloud-backup
+  cancel-in-progress: false   # 前一次還在跑就排隊，不要砍掉它
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350      # 單一 job 上限是 6 小時，留一點餘裕
+
+    env:
+      RCLONE_VERSION: v1.74.4
+
+      # rclone 支援用環境變數定義 remote，這樣憑證不用落地成設定檔。
+      # 命名規則：RCLONE_CONFIG_<REMOTE大寫>_<選項大寫>
+      RCLONE_CONFIG_R2_TYPE: s3
+      RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+      RCLONE_CONFIG_R2_REGION: auto
+      RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+
+      RCLONE_CONFIG_B2_TYPE: b2
+      RCLONE_CONFIG_B2_ACCOUNT: ${{ secrets.B2_KEY_ID }}
+      RCLONE_CONFIG_B2_KEY: ${{ secrets.B2_APP_KEY }}
+
+      B2_BUCKET: ${{ secrets.B2_BUCKET }}
+
+    steps:
+      - name: Install rclone (pinned version)
+        run: |
+          set -euo pipefail
+          curl -fsSLO "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          unzip -q "rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          sudo install -m 755 "rclone-${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
+          rclone version
+
+      # ubuntu-latest 內建的 postgresql-client 版本不夠新。
+      # 你其中一個 Neon project 跑 PostgreSQL 18.4，pg_dump 主版本必須 >= server，
+      # 否則會直接 "aborting because of server version mismatch"。
+      - name: Install PostgreSQL 18 client
+        run: |
+          set -euo pipefail
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
+          echo "deb https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-18
+          pg_dump --version
+
+      - name: Verify both remotes are reachable
+        run: |
+          set -euo pipefail
+          echo "--- R2 buckets ---"
+          rclone lsd r2:
+          echo "--- B2 bucket ---"
+          rclone lsd "b2:${B2_BUCKET}"
+
+      - name: Dump Neon databases
+        env:
+          # 用 env 傳而不是直接寫在命令列 —— 命令列參數會出現在 process list
+          NEON_TWCV_URL: ${{ secrets.NEON_TWCV_URL }}
+          NEON_SAVE_URL: ${{ secrets.NEON_SAVE_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p dumps
+          STAMP=$(date -u +%Y-%m-%d_%H%M)
+          # ⚠️ Secrets 裡必須存 direct 連線字串（host 不能有 -pooler）。
+          # pooled 走 PgBouncer 的 transaction pooling，不支援 pg_dump
+          # 需要的一致性快照。
+          pg_dump --dbname="$NEON_TWCV_URL" \
+                  --format=custom --compress=9 --no-owner --no-privileges \
+                  --file="dumps/twcv-${STAMP}.dump"
+          pg_dump --dbname="$NEON_SAVE_URL" \
+                  --format=custom --compress=9 --no-owner --no-privileges \
+                  --file="dumps/save-${STAMP}.dump"
+          ls -lh dumps/
+
+      # 上傳「壞掉的 dump」比沒有 dump 更危險 —— 你會以為有備份。
+      # 所以先確認每個檔案都解析得開、而且真的含資料。
+      - name: Verify dumps before uploading
+        run: |
+          set -euo pipefail
+          for f in dumps/*.dump; do
+            n=$(pg_restore --list "$f" | grep -c 'TABLE DATA' || true)
+            echo "$f -> $n tables with data"
+            if [ "$n" -eq 0 ]; then
+              echo "::error::$f contains no table data — refusing to upload"
+              exit 1
+            fi
+          done
+
+      - name: Upload dumps to B2
+        run: |
+          set -euo pipefail
+          rclone copy dumps "b2:${B2_BUCKET}/neon/" --stats-one-line
+
+      # 自動列出所有 bucket —— 以後在 R2 新增 bucket 不用改這個檔案。
+      - name: Sync every R2 bucket to B2
+        run: |
+          set -euo pipefail
+          for bucket in $(rclone lsjson r2: --dirs-only | jq -r '.[].Name'); do
+            echo "::group::sync ${bucket}"
+            rclone sync "r2:${bucket}" "b2:${B2_BUCKET}/r2/${bucket}" \
+              --fast-list \
+              --transfers 16 \
+              --checkers 32 \
+              --stats 60s \
+              --stats-one-line
+            echo "::endgroup::"
+          done
+
+      # dump 每天一份，不清會無限累積。
+      # 注意：如果 B2 bucket 開了 versioning，delete 只會加 delete marker，
+      # 舊版本要靠 B2 的 lifecycle rule 才會真的消失。
+      - name: Rotate dumps older than 30 days
+        run: |
+          set -euo pipefail
+          rclone delete "b2:${B2_BUCKET}/neon/" --min-age 30d --stats-one-line
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo "### 備份結果"
+            echo ""
+            if rclone size "b2:${B2_BUCKET}" --json > /tmp/size.json 2>/dev/null; then
+              jq -r '"總計 \(.count) 個物件，\((.bytes/1073741824*100|round)/100) GB"' /tmp/size.json
+            else
+              echo "無法讀取 B2 用量"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
