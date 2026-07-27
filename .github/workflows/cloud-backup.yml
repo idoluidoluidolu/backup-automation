@@ -72,7 +72,21 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
           sudo apt-get update -qq
           sudo apt-get install -y -qq postgresql-client-18
-          pg_dump --version
+
+          # runner 預裝並「運行著」PostgreSQL 16，而 /usr/bin/pg_dump 是
+          # postgresql-common 的 wrapper —— 它會挑現有 cluster 的版本(16)，
+          # 不是我們剛裝的 18。把 18 的 bin 目錄插到後續步驟的 PATH 最前面。
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+
+          # 斷言，不是只印出來。上一版只有 `pg_dump --version` 沒有檢查，
+          # 結果它印了 16.14 還是讓步驟通過，問題被推遲到 dump 才爆。
+          PGDUMP=/usr/lib/postgresql/18/bin/pg_dump
+          "$PGDUMP" --version
+          MAJOR=$("$PGDUMP" --version | grep -oE '[0-9]+' | head -1)
+          if [ "$MAJOR" -lt 18 ]; then
+            echo "::error::pg_dump 主版本是 $MAJOR，需要 >= 18"
+            exit 1
+          fi
 
       - name: Verify both remotes are reachable
         run: |
@@ -89,6 +103,10 @@ jobs:
           NEON_SAVE_URL: ${{ secrets.NEON_SAVE_URL }}
         run: |
           set -euo pipefail
+          # 印出來確認 PATH 真的指向 18 —— 兩個 Neon project 分別跑 17.10 和 18.4，
+          # pg_dump 主版本必須 >= 兩者中較高的那個。
+          which pg_dump
+          pg_dump --version
           mkdir -p dumps
           STAMP=$(date -u +%Y-%m-%d_%H%M)
           # ⚠️ Secrets 裡必須存 direct 連線字串（host 不能有 -pooler）。
