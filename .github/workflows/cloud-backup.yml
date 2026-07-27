@@ -25,10 +25,14 @@ jobs:
     timeout-minutes: 350      # 單一 job 上限是 6 小時，留一點餘裕
 
     env:
-      RCLONE_VERSION: v1.74.4
+      # ⚠️ 這個變數千萬不能叫 RCLONE_VERSION。
+      # rclone 會把 RCLONE_<FLAG> 形式的環境變數當成命令行參數，
+      # RCLONE_VERSION 會被解讀成 --version（布林 flag），值是 "v1.74.4"
+      # 就直接 CRITICAL 退出。任何自訂變數都要避開 RCLONE_ 前綴。
+      PINNED_RCLONE_VERSION: v1.74.4
 
-      # rclone 支援用環境變數定義 remote，這樣憑證不用落地成設定檔。
-      # 命名規則：RCLONE_CONFIG_<REMOTE大寫>_<選項大寫>
+      # 下面這些是刻意使用該命名空間 —— rclone 支援用環境變數定義 remote，
+      # 憑證就不用落地成設定檔。規則：RCLONE_CONFIG_<REMOTE大寫>_<選項大寫>
       RCLONE_CONFIG_R2_TYPE: s3
       RCLONE_CONFIG_R2_PROVIDER: Cloudflare
       RCLONE_CONFIG_R2_REGION: auto
@@ -46,9 +50,10 @@ jobs:
       - name: Install rclone (pinned version)
         run: |
           set -euo pipefail
-          curl -fsSLO "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          unzip -q "rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          sudo install -m 755 "rclone-${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
+          V="${PINNED_RCLONE_VERSION}"
+          curl -fsSLO "https://downloads.rclone.org/${V}/rclone-${V}-linux-amd64.zip"
+          unzip -q "rclone-${V}-linux-amd64.zip"
+          sudo install -m 755 "rclone-${V}-linux-amd64/rclone" /usr/local/bin/rclone
           rclone version
 
       # ubuntu-latest 內建的 postgresql-client 版本不夠新。
@@ -57,6 +62,10 @@ jobs:
       - name: Install PostgreSQL 18 client
         run: |
           set -euo pipefail
+          # runner 可能已經有同名的 keyring（預裝了 PostgreSQL）。
+          # gpg --dearmor -o 遇到既有檔案會失敗，非互動環境不會問你要不要覆寫，
+          # 所以先移除讓這步變成幂等的。
+          sudo rm -f /etc/apt/trusted.gpg.d/pgdg.gpg
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
             | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
           echo "deb https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
