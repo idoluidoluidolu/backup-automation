@@ -96,6 +96,48 @@ jobs:
           echo "--- B2 bucket ---"
           rclone lsd "b2:${B2_BUCKET}"
 
+      # 讓設定錯誤在「正確的地方」爆掉。
+      # pg_dump 的 --dbname 如果拿到不是 postgresql:// 開頭的字串，會把它當成
+      # 本機資料庫名稱、改連 unix socket，錯誤訊息變成
+      #   connection to server on socket "/var/run/postgresql/..." failed
+      # 看起來完全像資料庫掛了，實際原因卻是 secret 貼上時多了引號或空白。
+      # 這個步驟只印長度和首字元，不會洩漏連線字串內容。
+      - name: Validate Neon connection strings
+        env:
+          NEON_TWCV_URL: ${{ secrets.NEON_TWCV_URL }}
+          NEON_SAVE_URL: ${{ secrets.NEON_SAVE_URL }}
+        run: |
+          set -uo pipefail
+          fail=0
+          for name in NEON_TWCV_URL NEON_SAVE_URL; do
+            val="${!name}"
+            len=${#val}
+            if [ "$len" -eq 0 ]; then
+              echo "::error::${name} 是空的 —— secret 沒設，或名稱拼錯"
+              fail=1
+              continue
+            fi
+            case "$val" in
+              postgresql://*|postgres://*)
+                if printf '%s' "$val" | grep -q '[[:space:]]'; then
+                  echo "::error::${name} 含有空白或換行（長度 ${len}）—— 貼上時多帶了字元"
+                  fail=1
+                elif printf '%s' "$val" | grep -q -- '-pooler\.'; then
+                  echo "::error::${name} 是 pooled 連線（含 -pooler）—— pg_dump 需要 direct，請到 Neon 關掉 Connection pooling 重新複製"
+                  fail=1
+                else
+                  echo "${name}: OK（${len} 字元，direct）"
+                fi
+                ;;
+              *)
+                first=$(printf '%s' "$val" | cut -c1)
+                echo "::error::${name} 不是以 postgresql:// 開頭（長度 ${len}，首字元是 '${first}'）—— 複製時很可能把引號一起帶進來了"
+                fail=1
+                ;;
+            esac
+          done
+          exit $fail
+
       - name: Dump Neon databases
         env:
           # 用 env 傳而不是直接寫在命令列 —— 命令列參數會出現在 process list
