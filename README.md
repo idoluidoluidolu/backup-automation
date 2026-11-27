@@ -47,7 +47,8 @@ pooled 連線走 PgBouncer 的 transaction pooling，不支援 `pg_dump` 需要�
 - 自動：每天 UTC 19:00（台灣 03:00）
 - 手動：Actions → Cloud Backup → Run workflow
 
-第一次約 60～120 分鐘（11 GB、5.7 萬個物件），之後增量只要幾分鐘。
+每次約 1 小時（2026-11：B2 上 137 GB、63 萬個物件，光是比對清單就要不少時間）。
+GitHub 的排程常晚 2～9 小時才開跑，對每日備份無所謂。
 
 ## 設計上刻意的決定
 
@@ -57,5 +58,10 @@ pooled 連線走 PgBouncer 的 transaction pooling，不支援 `pg_dump` 需要�
   跑 18.4，`pg_dump` 主版本必須 ≥ server 否則直接拒絕執行。
 - **自動列出 R2 bucket**：以後在 Cloudflare 新增 bucket 不用改這個檔案。
 - **rclone 用環境變數設定 remote**：憑證不落地成設定檔。
+- **自動續命**：這個 repo 是公開的，太久沒有提交 GitHub 會自動停掉排程（2026-11-25 被停過一次，
+  停了兩天才發現）。workflow 最後的 `keepalive` job 發現最後一次提交超過 40 天，就更新
+  `KEEPALIVE.md` 補一筆提交。手動測試：Run workflow 時勾 `keepalive_test`（不跑備份）。
+- **權限分開**：`GITHUB_TOKEN` 預設不給權限，只有 `keepalive` job 能寫入 repo；
+  拿得到金鑰的 `backup` job 沒有寫入權限。
 
 完整設定步驟見 [SETUP.md](SETUP.md)。

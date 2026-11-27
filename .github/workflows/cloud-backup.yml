@@ -14,6 +14,14 @@ on:
     # 這對每日備份無所謂。
     - cron: '0 19 * * *'
   workflow_dispatch:        # 允許在 Actions 頁面手動觸發
+    inputs:
+      keepalive_test:
+        description: '只測試「續命」那一步：不跑備份，直接補一筆提交'
+        type: boolean
+        default: false
+
+# GITHUB_TOKEN 預設一律不給權限；只有檔尾 keepalive 那個 job 需要寫入。
+permissions: {}
 
 concurrency:
   group: cloud-backup
@@ -21,6 +29,7 @@ concurrency:
 
 jobs:
   backup:
+    if: ${{ !inputs.keepalive_test }}
     runs-on: ubuntu-latest
     timeout-minutes: 350      # 單一 job 上限是 6 小時，留一點餘裕
 
@@ -227,3 +236,44 @@ jobs:
               echo "無法讀取 B2 用量"
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # 公開 repo 太久沒有提交，GitHub 會自動停掉排程：這個 repo 7-27 之後沒再提交，
+  # 2026-11-25 排程就被停了（狀態 disabled_inactivity），停了兩天才發現。
+  # 這個 job 在每次備份後檢查：最後一次提交超過 40 天，就更新 KEEPALIVE.md 補一筆提交，讓計時歸零。
+  # 跟 backup 分成兩個 job：拿得到 R2／B2／Neon 金鑰的 backup job 不必有寫入 repo 的權限。
+  # 手動測試：Actions → Cloud Backup → Run workflow，勾 keepalive_test（不跑備份，強制補一筆）。
+  keepalive:
+    needs: backup
+    if: ${{ always() }}         # 備份失敗、或被略過（keepalive_test）也照樣續命
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Commit KEEPALIVE.md if the last commit is 40+ days old
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.keepalive_test && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          last=$(gh api "repos/${GITHUB_REPOSITORY}/commits?per_page=1" --jq '.[0].commit.committer.date')
+          age=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 ))
+          echo "最後一次提交：${last}（${age} 天前）"
+          if [ "$FORCE" != "true" ] && [ "$age" -lt 40 ]; then
+            echo "40 天內有提交，不用補。"
+            exit 0
+          fi
+          now=$(date -u +%Y-%m-%dT%H:%MZ)
+          printf '%s\n' \
+            "# 排程續命紀錄" \
+            "" \
+            "這個 repo 是公開的。公開 repo 太久沒有提交，GitHub 會自動停掉排程（2026-11-25 被停過一次）。" \
+            "cloud-backup.yml 的 keepalive job 發現最後一次提交超過 40 天，就更新這個檔案補一筆提交。" \
+            "" \
+            "最後一次自動更新：${now}" > KEEPALIVE.md
+          sha=$(gh api "repos/${GITHUB_REPOSITORY}/contents/" --jq '.[] | select(.path == "KEEPALIVE.md") | .sha')
+          args=(--method PUT "repos/${GITHUB_REPOSITORY}/contents/KEEPALIVE.md"
+                -f "message=chore: keep the backup schedule alive (${now})"
+                -f "content=$(base64 -w0 KEEPALIVE.md)")
+          if [ -n "$sha" ]; then args+=(-f "sha=${sha}"); fi
+          gh api "${args[@]}" --jq '"已補一筆提交：" + .commit.sha'
